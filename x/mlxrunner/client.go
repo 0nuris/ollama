@@ -165,6 +165,7 @@ type completionOpts struct {
 	RepeatLastN     int     `json:"repeat_last_n,omitempty"`
 	PresencePenalty float32 `json:"presence_penalty,omitempty"`
 	NumPredict      int     `json:"num_predict,omitempty"`
+	NumCtx          int     `json:"num_ctx,omitempty"`
 }
 
 type CompletionResponse struct {
@@ -213,6 +214,7 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 			RepeatLastN:     req.Options.RepeatLastN,
 			PresencePenalty: req.Options.PresencePenalty,
 			NumPredict:      req.Options.NumPredict,
+			NumCtx:          req.Options.NumCtx,
 		}
 	}
 

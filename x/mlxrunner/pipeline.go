@@ -51,15 +51,20 @@ func (r *Runner) TextGenerationPipeline(request Request) error {
 		return errors.New("empty prompt")
 	}
 
-	if len(inputs) >= r.contextLength {
+	effectiveCtx := r.contextLength
+	if request.Options.NumCtx > 0 && request.Options.NumCtx < effectiveCtx {
+		effectiveCtx = request.Options.NumCtx
+	}
+
+	if len(inputs) >= effectiveCtx {
 		return api.StatusError{
 			StatusCode:   http.StatusBadRequest,
-			ErrorMessage: fmt.Sprintf("input length (%d tokens) exceeds the model's maximum context length (%d tokens)", len(inputs), r.contextLength),
+			ErrorMessage: fmt.Sprintf("input length (%d tokens) exceeds effective context length (%d tokens; model max %d)", len(inputs), effectiveCtx, r.contextLength),
 		}
 	}
 
-	// Cap generation to stay within the model's context length
-	maxGenerate := r.contextLength - len(inputs)
+	// Cap generation to stay within the effective context length
+	maxGenerate := effectiveCtx - len(inputs)
 	if request.Options.MaxTokens <= 0 {
 		request.Options.MaxTokens = maxGenerate
 	} else {

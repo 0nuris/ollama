@@ -38,6 +38,7 @@ type TextCompletionsRequest struct {
 		RepeatLastN     int     `json:"repeat_last_n"`
 		PresencePenalty float32 `json:"presence_penalty"`
 		MaxTokens       int     `json:"max_tokens"`
+		NumCtx          int     `json:"num_ctx"`
 
 		// Deprecated: use MaxTokens instead
 		NumPredict int `json:"num_predict"`
