@@ -129,6 +129,112 @@ func TestEstimateKVCacheBytesFromConfig(t *testing.T) {
 	}
 }
 
+// gemma3-style: explicit layer_types mix. Sliding layers cap at sw, full
+// layers grow to ctx. Verified against x/models/gemma3.NewCachesWithCtx.
+func TestEstimateKVCacheBytesGemma3LayerTypes(t *testing.T) {
+	// 6 layers: 5 sliding + 1 full (matches gemma-3-270m's pattern).
+	// Per-token bytes = 2 (K+V) * 1 kvHead * 256 headDim * 2 (bf16) = 1024.
+	cfg := []byte(`{
+		"num_hidden_layers": 6,
+		"num_attention_heads": 4,
+		"num_key_value_heads": 1,
+		"head_dim": 256,
+		"max_position_embeddings": 32768,
+		"sliding_window": 512,
+		"layer_types": [
+			"sliding_attention","sliding_attention","sliding_attention",
+			"sliding_attention","sliding_attention","full_attention"
+		],
+		"torch_dtype": "bfloat16"
+	}`)
+	const numCtx = 4096
+	const perToken = uint64(2 * 1 * 256 * 2)
+	want := perToken * (5*512 + 1*4096) // sliding capped at sw=512
+	if got := estimateKVCacheBytesFromConfig(cfg, numCtx); got != want {
+		t.Errorf("gemma3 layer_types estimate = %d, want %d", got, want)
+	}
+}
+
+// gemma3-style fallback: no layer_types, sliding_window_pattern=6 means
+// 1 in 6 layers (indices 5, 11, 17, ...) is full attention.
+func TestEstimateKVCacheBytesGemma3PatternFallback(t *testing.T) {
+	cfg := []byte(`{
+		"num_hidden_layers": 18,
+		"num_attention_heads": 4,
+		"num_key_value_heads": 1,
+		"head_dim": 256,
+		"max_position_embeddings": 32768,
+		"sliding_window": 512,
+		"sliding_window_pattern": 6,
+		"torch_dtype": "bfloat16"
+	}`)
+	const numCtx = 4096
+	const perToken = uint64(2 * 1 * 256 * 2)
+	// 18 layers / 6 = 3 full layers, 15 sliding.
+	want := perToken * (15*512 + 3*4096)
+	if got := estimateKVCacheBytesFromConfig(cfg, numCtx); got != want {
+		t.Errorf("gemma3 pattern fallback estimate = %d, want %d", got, want)
+	}
+}
+
+// gemma4 E2B-style: 35 layers, 20 shared (last 20 reuse donor KV from
+// earlier same-type layers). Borrowed from x/models/gemma4/gemma4_test.go.
+func TestEstimateKVCacheBytesGemma4E2BSharing(t *testing.T) {
+	cfg := []byte(`{
+		"text_config": {
+			"num_hidden_layers": 35,
+			"num_attention_heads": 8,
+			"num_key_value_heads": 1,
+			"head_dim": 256,
+			"max_position_embeddings": 131072,
+			"sliding_window": 512,
+			"sliding_window_pattern": 5,
+			"num_kv_shared_layers": 20,
+			"layer_types": [
+				"sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
+				"sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
+				"sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
+				"sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
+				"sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
+				"sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention",
+				"sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"
+			],
+			"torch_dtype": "bfloat16"
+		}
+	}`)
+	const numCtx = 4096
+	const perToken = uint64(2 * 1 * 256 * 2)
+	// 35 layers, 20 shared -> 15 own KV. With pattern of 4 sliding + 1
+	// full per group of 5, the first 15 layers are 12 sliding + 3 full.
+	want := perToken * (12*512 + 3*4096)
+	if got := estimateKVCacheBytesFromConfig(cfg, numCtx); got != want {
+		t.Errorf("gemma4 E2B estimate = %d, want %d", got, want)
+	}
+}
+
+// torch_dtype=float32 doubles the per-element size.
+func TestEstimateKVCacheBytesFloat32Dtype(t *testing.T) {
+	cfgBF16 := `{
+		"num_hidden_layers": 4,
+		"num_key_value_heads": 2,
+		"head_dim": 8,
+		"max_position_embeddings": 1024,
+		"torch_dtype": "bfloat16"
+	}`
+	cfgFP32 := `{
+		"num_hidden_layers": 4,
+		"num_key_value_heads": 2,
+		"head_dim": 8,
+		"max_position_embeddings": 1024,
+		"torch_dtype": "float32"
+	}`
+	bf16 := estimateKVCacheBytesFromConfig([]byte(cfgBF16), 256)
+	fp32 := estimateKVCacheBytesFromConfig([]byte(cfgFP32), 256)
+	if bf16 == 0 || fp32 != 2*bf16 {
+		t.Errorf("expected fp32 to be 2x bf16: bf16=%d fp32=%d", bf16, fp32)
+	}
+}
+
 func TestEstimateKVCacheBytesScalesLinearlyWithCtx(t *testing.T) {
 	cfg := []byte(`{
 		"num_hidden_layers": 36,

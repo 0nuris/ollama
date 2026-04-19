@@ -29,6 +29,7 @@ import (
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/x/imagegen"
 	"github.com/ollama/ollama/x/imagegen/manifest"
+	"github.com/ollama/ollama/x/mlxrunner/kvplan"
 )
 
 // Client wraps an MLX runner subprocess to implement llm.LlamaServer for LLM models.
@@ -144,68 +145,112 @@ func estimateKVCacheBytes(m *manifest.ModelManifest, numCtx int) uint64 {
 }
 
 // estimateKVCacheBytesFromConfig parses a HuggingFace-style config.json
-// blob and returns the KV cache footprint at numCtx. Assumes fp16/bf16
-// (2 bytes/element) which is the dtype used by every model the runner
-// currently supports.
+// blob and returns the steady-state KV cache footprint at numCtx.
+//
+// Mirrors the per-layer allocation logic in x/models/gemma3 and gemma4:
+// shared layers (gemma4 num_kv_shared_layers) own no cache, sliding-window
+// layers allocate a RotatingKVCache of min(sliding_window, numCtx) tokens,
+// and full-attention layers allocate a KVCache that grows up to numCtx.
+//
+// Element size is taken from torch_dtype (bf16/fp16 default → 2 bytes).
+// The Go MLX runner does not yet implement mlx-lm's QuantizedKVCache, so
+// kv-bits style quantisation is not modelled here; if/when it is wired up,
+// kvDtypeBytes should consult that flag too. The result also under-counts
+// by Metal's per-buffer 16 KiB page padding (under 2 MiB on typical
+// configs), which is acceptable for a fit-check estimate.
+//
+// Returns 0 when the config lacks the dimensions needed to compute a
+// number, so callers fall back to the weights-only estimate.
 func estimateKVCacheBytesFromConfig(data []byte, numCtx int) uint64 {
-	// Common HuggingFace shape; multimodal models nest the same fields
-	// under "text_config".
+	type fields struct {
+		NumHiddenLayers       int      `json:"num_hidden_layers"`
+		NumAttentionHeads     int      `json:"num_attention_heads"`
+		NumKeyValueHeads      int      `json:"num_key_value_heads"`
+		HeadDim               int      `json:"head_dim"`
+		HiddenSize            int      `json:"hidden_size"`
+		MaxPositionEmbeddings int      `json:"max_position_embeddings"`
+		SlidingWindow         int      `json:"sliding_window"`
+		SlidingWindowPattern  int      `json:"sliding_window_pattern"`
+		LayerTypes            []string `json:"layer_types"`
+		NumKVSharedLayers     int      `json:"num_kv_shared_layers"`
+		TorchDtype            string   `json:"torch_dtype"`
+	}
 	var raw struct {
-		NumHiddenLayers       int `json:"num_hidden_layers"`
-		NumAttentionHeads     int `json:"num_attention_heads"`
-		NumKeyValueHeads      int `json:"num_key_value_heads"`
-		HeadDim               int `json:"head_dim"`
-		HiddenSize            int `json:"hidden_size"`
-		MaxPositionEmbeddings int `json:"max_position_embeddings"`
-		TextConfig            *struct {
-			NumHiddenLayers       int `json:"num_hidden_layers"`
-			NumAttentionHeads     int `json:"num_attention_heads"`
-			NumKeyValueHeads      int `json:"num_key_value_heads"`
-			HeadDim               int `json:"head_dim"`
-			HiddenSize            int `json:"hidden_size"`
-			MaxPositionEmbeddings int `json:"max_position_embeddings"`
-		} `json:"text_config"`
+		fields
+		TextConfig *fields `json:"text_config"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return 0
 	}
 
-	layers, kvHeads, headDim, maxPos := raw.NumHiddenLayers, raw.NumKeyValueHeads, raw.HeadDim, raw.MaxPositionEmbeddings
-	if layers == 0 && raw.TextConfig != nil {
-		layers = raw.TextConfig.NumHiddenLayers
-		kvHeads = raw.TextConfig.NumKeyValueHeads
-		headDim = raw.TextConfig.HeadDim
-		maxPos = raw.TextConfig.MaxPositionEmbeddings
-		if kvHeads == 0 {
-			kvHeads = raw.TextConfig.NumAttentionHeads
+	f := raw.fields
+	if raw.TextConfig != nil && raw.TextConfig.NumHiddenLayers > 0 {
+		tf := *raw.TextConfig
+		if tf.TorchDtype == "" {
+			tf.TorchDtype = f.TorchDtype
 		}
-		if headDim == 0 && raw.TextConfig.NumAttentionHeads > 0 {
-			headDim = raw.TextConfig.HiddenSize / raw.TextConfig.NumAttentionHeads
-		}
-	} else {
-		if kvHeads == 0 {
-			kvHeads = raw.NumAttentionHeads
-		}
-		if headDim == 0 && raw.NumAttentionHeads > 0 {
-			headDim = raw.HiddenSize / raw.NumAttentionHeads
-		}
+		f = tf
 	}
 
-	if layers == 0 || kvHeads == 0 || headDim == 0 {
+	if f.NumKeyValueHeads == 0 {
+		f.NumKeyValueHeads = f.NumAttentionHeads
+	}
+	if f.HeadDim == 0 && f.NumAttentionHeads > 0 {
+		f.HeadDim = f.HiddenSize / f.NumAttentionHeads
+	}
+	if f.NumHiddenLayers == 0 || f.NumKeyValueHeads == 0 || f.HeadDim == 0 {
 		return 0
 	}
 
 	ctx := numCtx
-	if ctx <= 0 || (maxPos > 0 && ctx > maxPos) {
-		ctx = maxPos
+	if ctx <= 0 || (f.MaxPositionEmbeddings > 0 && ctx > f.MaxPositionEmbeddings) {
+		ctx = f.MaxPositionEmbeddings
 	}
 	if ctx <= 0 {
 		return 0
 	}
 
-	const dtypeBytes = 2 // fp16/bf16
-	const kAndV = 2
-	return uint64(kAndV) * uint64(layers) * uint64(kvHeads) * uint64(headDim) * uint64(ctx) * uint64(dtypeBytes)
+	// RotatingKVCache size, capped by ctx. SlidingWindow == 0 means the
+	// model code allocates a plain KVCache for every layer regardless of
+	// layer_types, so treat that as "no sliding".
+	sw := f.SlidingWindow
+	if sw > 0 && ctx < sw {
+		sw = ctx
+	}
+
+	perToken := uint64(2) * uint64(f.NumKeyValueHeads) * uint64(f.HeadDim) * kvDtypeBytes(f.TorchDtype)
+	donors, _ := kvplan.KVShareMap(f.LayerTypes, int32(f.NumHiddenLayers), int32(f.NumKVSharedLayers))
+
+	var total uint64
+	for i := int32(0); i < int32(f.NumHiddenLayers); i++ {
+		if _, shared := donors[i]; shared {
+			continue
+		}
+		if sw > 0 && kvplan.IsLayerSliding(i, f.LayerTypes, int32(f.SlidingWindowPattern)) {
+			total += perToken * uint64(sw)
+		} else {
+			total += perToken * uint64(ctx)
+		}
+	}
+	return total
+}
+
+// kvDtypeBytes maps a HuggingFace torch_dtype string to bytes-per-element
+// for the projected K/V tensors the runner caches. Mirrors the cache-type
+// vocabulary in fs/ggml.kvCacheBytesPerElement (kept in sync deliberately
+// rather than imported, to avoid coupling the MLX path to the GGML path).
+//
+// QuantizedKVCache (mlx-lm --kv-bits) is not yet supported by the Go
+// runner; route any future flag through here to keep the estimator honest.
+func kvDtypeBytes(torchDtype string) uint64 {
+	switch strings.ToLower(strings.TrimSpace(torchDtype)) {
+	case "float32", "fp32", "f32":
+		return 4
+	case "float16", "fp16", "f16", "bfloat16", "bf16", "":
+		return 2
+	default:
+		return 2
+	}
 }
 
 // WaitUntilRunning waits for the subprocess to be ready.

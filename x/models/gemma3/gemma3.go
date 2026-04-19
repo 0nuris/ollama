@@ -7,6 +7,7 @@ import (
 	"math"
 
 	"github.com/ollama/ollama/x/mlxrunner/cache"
+	"github.com/ollama/ollama/x/mlxrunner/kvplan"
 	"github.com/ollama/ollama/x/mlxrunner/mlx"
 	"github.com/ollama/ollama/x/mlxrunner/model"
 	"github.com/ollama/ollama/x/mlxrunner/model/base"
@@ -192,13 +193,7 @@ func resolveWeightPrefix(tensors map[string]*mlx.Array) string {
 }
 
 func isLayerSliding(layerIdx int32, cfg *TextConfig) bool {
-	if len(cfg.LayerTypes) > 0 && int(layerIdx) < len(cfg.LayerTypes) {
-		return cfg.LayerTypes[layerIdx] == "sliding_attention"
-	}
-	if cfg.SlidingWindowPattern <= 0 {
-		return false
-	}
-	return (layerIdx+1)%cfg.SlidingWindowPattern != 0
+	return kvplan.IsLayerSliding(layerIdx, cfg.LayerTypes, cfg.SlidingWindowPattern)
 }
 
 func precomputeGemmaScaledWeights(m *Model) {

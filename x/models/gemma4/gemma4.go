@@ -7,6 +7,7 @@ import (
 	"math"
 
 	"github.com/ollama/ollama/x/mlxrunner/cache"
+	"github.com/ollama/ollama/x/mlxrunner/kvplan"
 	"github.com/ollama/ollama/x/mlxrunner/mlx"
 	"github.com/ollama/ollama/x/mlxrunner/model"
 	"github.com/ollama/ollama/x/mlxrunner/model/base"
@@ -456,28 +457,7 @@ func parseTextConfig(configData []byte) (TextConfig, error) {
 	cfg.RouterScale = float32(1.0 / math.Sqrt(float64(cfg.HiddenSize)))
 
 	// Compute KV sharing map.
-	cfg.KVShareMap = make(map[int32]int32)
-	cfg.KVDonors = make(map[int32]bool)
-	if cfg.NumKVSharedLayers > 0 && len(cfg.LayerTypes) > 0 {
-		firstShared := cfg.NumHiddenLayers - cfg.NumKVSharedLayers
-		prevLayers := cfg.LayerTypes[:firstShared]
-
-		for i := firstShared; i < cfg.NumHiddenLayers; i++ {
-			layerType := cfg.LayerTypes[i]
-			// Find the last non-shared layer of the same type.
-			donor := int32(-1)
-			for j := len(prevLayers) - 1; j >= 0; j-- {
-				if prevLayers[j] == layerType {
-					donor = int32(j)
-					break
-				}
-			}
-			if donor >= 0 {
-				cfg.KVShareMap[i] = donor
-				cfg.KVDonors[donor] = true
-			}
-		}
-	}
+	cfg.KVShareMap, cfg.KVDonors = kvplan.KVShareMap(cfg.LayerTypes, cfg.NumHiddenLayers, cfg.NumKVSharedLayers)
 
 	return cfg, nil
 }
@@ -502,13 +482,7 @@ func resolveWeightPrefix(tensors map[string]*mlx.Array) string {
 }
 
 func isLayerSliding(layerIdx int32, cfg *TextConfig) bool {
-	if len(cfg.LayerTypes) > 0 && int(layerIdx) < len(cfg.LayerTypes) {
-		return cfg.LayerTypes[layerIdx] == "sliding_attention"
-	}
-	if cfg.SlidingWindowPattern <= 0 {
-		return false
-	}
-	return (layerIdx+1)%cfg.SlidingWindowPattern != 0
+	return kvplan.IsLayerSliding(layerIdx, cfg.LayerTypes, cfg.SlidingWindowPattern)
 }
 
 // precomputeGemmaScaledWeights assigns raw norm weights to the *Scaled fields.
