@@ -35,6 +35,7 @@ import (
 type Client struct {
 	port          int
 	modelName     string
+	numCtx        int // load-time cap; 0 means use model max
 	contextLength atomic.Int64
 	memory        atomic.Uint64
 	done          chan struct{}
@@ -101,14 +102,17 @@ func (w *statusWriter) getLastErr() string {
 }
 
 // NewClient prepares a new MLX runner client for LLM models.
-// The subprocess is not started until Load() is called.
-func NewClient(modelName string) (*Client, error) {
+// The subprocess is not started until Load() is called. numCtx, when > 0,
+// is forwarded to the subprocess as --num-ctx and used to cap the runner's
+// context length (and thus the lazy KV cache growth) to min(model max, numCtx).
+func NewClient(modelName string, numCtx int) (*Client, error) {
 	if err := imagegen.CheckPlatformSupport(); err != nil {
 		return nil, err
 	}
 
 	c := &Client{
 		modelName: modelName,
+		numCtx:    numCtx,
 		done:      make(chan struct{}),
 		client:    http.DefaultClient,
 	}
@@ -358,8 +362,12 @@ func (c *Client) Load(ctx context.Context, _ ml.SystemInfo, gpus []ml.DeviceInfo
 		exe = eval
 	}
 
-	// Spawn subprocess: ollama runner --mlx-engine --model <name> --port <port>
-	cmd := exec.Command(exe, "runner", "--mlx-engine", "--model", c.modelName, "--port", strconv.Itoa(port))
+	// Spawn subprocess: ollama runner --mlx-engine --model <name> --port <port> [--num-ctx <n>]
+	cmdArgs := []string{"runner", "--mlx-engine", "--model", c.modelName, "--port", strconv.Itoa(port)}
+	if c.numCtx > 0 {
+		cmdArgs = append(cmdArgs, "--num-ctx", strconv.Itoa(c.numCtx))
+	}
+	cmd := exec.Command(exe, cmdArgs...)
 	cmd.Env = os.Environ()
 
 	// Set library path environment variable for MLX libraries

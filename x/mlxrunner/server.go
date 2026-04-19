@@ -37,16 +37,19 @@ func Execute(args []string) error {
 	var (
 		modelName string
 		port      int
+		numCtx    int
 	)
 
 	flagSet := flag.NewFlagSet("mlxrunner", flag.ExitOnError)
 	flagSet.StringVar(&modelName, "model", "", "Model name")
 	flagSet.IntVar(&port, "port", 0, "Port to listen on")
+	flagSet.IntVar(&numCtx, "num-ctx", 0, "Cap context length to min(model max, num-ctx); 0 means use the model's max")
 	_ = flagSet.Bool("verbose", false, "Enable debug logging")
 	flagSet.Parse(args)
 
 	runner := Runner{
-		Requests: make(chan Request),
+		Requests:    make(chan Request),
+		NumCtxLimit: numCtx,
 	}
 
 	if err := runner.Load(modelName); err != nil {

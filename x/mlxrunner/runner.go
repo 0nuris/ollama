@@ -51,6 +51,9 @@ type Runner struct {
 	Requests      chan Request
 	cache         kvCache
 	contextLength int
+	// NumCtxLimit, when > 0, caps contextLength after Load to
+	// min(model max, NumCtxLimit). Set from the --num-ctx flag.
+	NumCtxLimit int
 }
 
 func (r *Runner) Load(modelName string) error {
@@ -80,6 +83,9 @@ func (r *Runner) Load(modelName string) error {
 	r.Model = m
 	r.Tokenizer = m.Tokenizer()
 	r.contextLength = m.MaxContextLength()
+	if r.NumCtxLimit > 0 && r.NumCtxLimit < r.contextLength {
+		r.contextLength = r.NumCtxLimit
+	}
 
 	mlx.EnableCompile()
 	return nil
