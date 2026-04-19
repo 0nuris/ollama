@@ -174,6 +174,17 @@ func estimateKVCacheBytesFromConfig(data []byte, numCtx int) uint64 {
 		LayerTypes            []string `json:"layer_types"`
 		NumKVSharedLayers     int      `json:"num_kv_shared_layers"`
 		TorchDtype            string   `json:"torch_dtype"`
+
+		// qwen3.5 hybrid (gated-delta-net linear attention): layers
+		// marked "linear_attention" allocate a fixed RecurrentCache
+		// instead of a context-scaling KVCache. See
+		// x/models/qwen3_5.NewCaches and kvplan.RecurrentStateBytes.
+		FullAttentionInterval int `json:"full_attention_interval"`
+		LinearNumKeyHeads     int `json:"linear_num_key_heads"`
+		LinearNumValueHeads   int `json:"linear_num_value_heads"`
+		LinearKeyHeadDim      int `json:"linear_key_head_dim"`
+		LinearValueHeadDim    int `json:"linear_value_head_dim"`
+		LinearConvKernelDim   int `json:"linear_conv_kernel_dim"`
 	}
 	var raw struct {
 		fields
@@ -218,12 +229,32 @@ func estimateKVCacheBytesFromConfig(data []byte, numCtx int) uint64 {
 		sw = ctx
 	}
 
-	perToken := uint64(2) * uint64(f.NumKeyValueHeads) * uint64(f.HeadDim) * kvDtypeBytes(f.TorchDtype)
+	dtype := kvDtypeBytes(f.TorchDtype)
+	perToken := uint64(2) * uint64(f.NumKeyValueHeads) * uint64(f.HeadDim) * dtype
 	donors, _ := kvplan.KVShareMap(f.LayerTypes, int32(f.NumHiddenLayers), int32(f.NumKVSharedLayers))
+
+	// Only treat layers as linear/recurrent if the config carries all the
+	// gated-delta-net dimensions; otherwise fall back to counting every
+	// non-sliding layer as full attention (the pre-hybrid behaviour) so
+	// unknown architectures stay on the conservative side.
+	hasLinearConfig := f.LinearNumKeyHeads > 0 && f.LinearNumValueHeads > 0 &&
+		f.LinearKeyHeadDim > 0 && f.LinearValueHeadDim > 0 && f.LinearConvKernelDim > 1
+	var recurrentPerLayer uint64
+	if hasLinearConfig {
+		recurrentPerLayer = kvplan.RecurrentStateBytes(
+			int32(f.LinearNumKeyHeads), int32(f.LinearNumValueHeads),
+			int32(f.LinearKeyHeadDim), int32(f.LinearValueHeadDim),
+			int32(f.LinearConvKernelDim), dtype,
+		)
+	}
 
 	var total uint64
 	for i := int32(0); i < int32(f.NumHiddenLayers); i++ {
 		if _, shared := donors[i]; shared {
+			continue
+		}
+		if hasLinearConfig && kvplan.IsLayerLinear(i, int32(f.NumHiddenLayers), int32(f.FullAttentionInterval), f.LayerTypes) {
+			total += recurrentPerLayer
 			continue
 		}
 		if sw > 0 && kvplan.IsLayerSliding(i, f.LayerTypes, int32(f.SlidingWindowPattern)) {

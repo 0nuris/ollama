@@ -103,3 +103,77 @@ func TestKVShareMapAllShared(t *testing.T) {
 		t.Errorf("expected empty maps when firstShared=0, got donors=%v isDonor=%v", donors, isDonor)
 	}
 }
+
+func TestIsLayerLinear(t *testing.T) {
+	// qwen3.5 9b layout: 32 layers, pattern 3 linear + 1 full.
+	qwen9b := make([]string, 32)
+	for i := 0; i < 32; i++ {
+		if (i+1)%4 == 0 {
+			qwen9b[i] = "full_attention"
+		} else {
+			qwen9b[i] = "linear_attention"
+		}
+	}
+
+	tests := []struct {
+		name     string
+		layers   []string
+		numHid   int32
+		interval int32
+		idx      int32
+		want     bool
+	}{
+		{"explicit layer_types: linear", qwen9b, 32, 4, 0, true},
+		{"explicit layer_types: full", qwen9b, 32, 4, 3, false},
+		{"explicit layer_types takes precedence over interval", []string{"full_attention", "full_attention"}, 2, 1, 0, false},
+		{"mixed case layer type (Full_Attention)", []string{"Full_Attention", "linear_attention"}, 2, 0, 0, false},
+		{"interval fallback: layer 0 is linear (1%4!=0)", nil, 32, 4, 0, true},
+		{"interval fallback: layer 3 is full (4%4==0)", nil, 32, 4, 3, false},
+		{"interval fallback: layer 7 is full", nil, 32, 4, 7, false},
+		{"interval <= 0 and no layer_types -> not linear", nil, 32, 0, 0, false},
+		{"partial layer_types array falls through to interval", []string{"linear_attention"}, 32, 4, 5, true},
+		{"empty layer_types with interval=1 -> every layer full", nil, 4, 1, 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsLayerLinear(tt.idx, tt.numHid, tt.interval, tt.layers); got != tt.want {
+				t.Errorf("IsLayerLinear(idx=%d, numHid=%d, interval=%d, layers=%v) = %v, want %v",
+					tt.idx, tt.numHid, tt.interval, tt.layers, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRecurrentStateBytes(t *testing.T) {
+	// qwen3.5 9b dims: nk=16, nv=32, dk=128, dv=128, convKernel=4, bf16=2.
+	// convState: [1, 3, 2*16*128 + 32*128] = [1, 3, 8192] -> 3*8192*2 = 49152 B
+	// deltaState: [1, 32, 128, 128] -> 524288 * 2 = 1048576 B
+	// Total: 1_097_728 bytes (~1.047 MiB).
+	const qwen9bExpect = uint64(3)*(2*16*128+32*128)*2 + uint64(32)*128*128*2
+
+	tests := []struct {
+		name                       string
+		nk, nv, dk, dv, convKernel int32
+		dtype                      uint64
+		want                       uint64
+	}{
+		{"qwen3.5 9b/27b (same linear dims) bf16", 16, 32, 128, 128, 4, 2, qwen9bExpect},
+		{"qwen3.5 fp32 doubles all bytes", 16, 32, 128, 128, 4, 4, 2 * qwen9bExpect},
+		{"invalid: zero nk -> 0", 0, 32, 128, 128, 4, 2, 0},
+		{"invalid: zero nv -> 0", 16, 0, 128, 128, 4, 2, 0},
+		{"invalid: zero dk -> 0", 16, 32, 0, 128, 4, 2, 0},
+		{"invalid: zero dv -> 0", 16, 32, 128, 0, 4, 2, 0},
+		{"invalid: convKernel=1 (no tail) -> 0", 16, 32, 128, 128, 1, 2, 0},
+		{"invalid: convKernel=0 -> 0", 16, 32, 128, 128, 0, 2, 0},
+		{"invalid: dtype=0 -> 0", 16, 32, 128, 128, 4, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := RecurrentStateBytes(tt.nk, tt.nv, tt.dk, tt.dv, tt.convKernel, tt.dtype)
+			if got != tt.want {
+				t.Errorf("RecurrentStateBytes(%d,%d,%d,%d,%d,%d) = %d, want %d",
+					tt.nk, tt.nv, tt.dk, tt.dv, tt.convKernel, tt.dtype, got, tt.want)
+			}
+		})
+	}
+}

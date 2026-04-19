@@ -257,3 +257,88 @@ func TestEstimateKVCacheBytesScalesLinearlyWithCtx(t *testing.T) {
 		t.Errorf("expected 2k estimate to be 2x 1k: at2k=%d at1k=%d", at2k, at1k)
 	}
 }
+
+// qwen3.5 9b-style hybrid: 32 hidden layers, every 4th is full attention
+// (8 full, 24 linear). Full layers scale with ctx; linear layers pin to a
+// fixed RecurrentCache footprint regardless of num_ctx.
+func TestEstimateKVCacheBytesQwen35Hybrid9B(t *testing.T) {
+	cfg := []byte(`{
+		"text_config": {
+			"num_hidden_layers": 32,
+			"num_attention_heads": 32,
+			"num_key_value_heads": 4,
+			"head_dim": 128,
+			"max_position_embeddings": 262144,
+			"full_attention_interval": 4,
+			"linear_num_key_heads": 16,
+			"linear_num_value_heads": 32,
+			"linear_key_head_dim": 128,
+			"linear_value_head_dim": 128,
+			"linear_conv_kernel_dim": 4,
+			"torch_dtype": "bfloat16"
+		}
+	}`)
+	const numCtx = 32768
+	const dtype = uint64(2)
+	const perToken = 2 * 4 * 128 * dtype                                   // full-layer per-token
+	const recurrent = uint64(3)*(2*16*128+32*128)*dtype + 32*128*128*dtype // linear per-layer
+	want := 8*perToken*numCtx + 24*recurrent
+	if got := estimateKVCacheBytesFromConfig(cfg, numCtx); got != want {
+		t.Errorf("qwen3.5 9b hybrid estimate = %d, want %d", got, want)
+	}
+}
+
+// qwen3.5 27b-style hybrid: 64 hidden layers, every 4th is full attention
+// (16 full, 48 linear). Same linear dims as 9b; full layers have wider GQA.
+func TestEstimateKVCacheBytesQwen35Hybrid27B(t *testing.T) {
+	cfg := []byte(`{
+		"text_config": {
+			"num_hidden_layers": 64,
+			"num_attention_heads": 40,
+			"num_key_value_heads": 8,
+			"head_dim": 128,
+			"max_position_embeddings": 262144,
+			"full_attention_interval": 4,
+			"linear_num_key_heads": 16,
+			"linear_num_value_heads": 32,
+			"linear_key_head_dim": 128,
+			"linear_value_head_dim": 128,
+			"linear_conv_kernel_dim": 4,
+			"torch_dtype": "bfloat16"
+		}
+	}`)
+	const numCtx = 16384
+	const dtype = uint64(2)
+	const perToken = 2 * 8 * 128 * dtype
+	const recurrent = uint64(3)*(2*16*128+32*128)*dtype + 32*128*128*dtype
+	want := 16*perToken*numCtx + 48*recurrent
+	if got := estimateKVCacheBytesFromConfig(cfg, numCtx); got != want {
+		t.Errorf("qwen3.5 27b hybrid estimate = %d, want %d", got, want)
+	}
+}
+
+// Without a complete set of linear_* dims the estimator must fall back to
+// the pre-hybrid behaviour (every non-sliding layer counted as full
+// attention) so unknown configs stay conservative rather than under-count.
+func TestEstimateKVCacheBytesFallsBackWhenLinearDimsMissing(t *testing.T) {
+	// Missing linear_conv_kernel_dim: hasLinearConfig should be false.
+	cfg := []byte(`{
+		"num_hidden_layers": 32,
+		"num_attention_heads": 32,
+		"num_key_value_heads": 4,
+		"head_dim": 128,
+		"max_position_embeddings": 262144,
+		"full_attention_interval": 4,
+		"linear_num_key_heads": 16,
+		"linear_num_value_heads": 32,
+		"linear_key_head_dim": 128,
+		"linear_value_head_dim": 128,
+		"torch_dtype": "bfloat16"
+	}`)
+	const numCtx = 4096
+	const perToken = uint64(2 * 4 * 128 * 2)
+	want := perToken * 32 * numCtx // every layer counted as full
+	if got := estimateKVCacheBytesFromConfig(cfg, numCtx); got != want {
+		t.Errorf("fallback estimate = %d, want %d", got, want)
+	}
+}
