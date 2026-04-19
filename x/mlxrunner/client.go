@@ -121,9 +121,85 @@ func NewClient(modelName string, numCtx int) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.memory.Store(uint64(modelManifest.TotalTensorSize()))
+	mem := uint64(modelManifest.TotalTensorSize())
+	if kv := estimateKVCacheBytes(modelManifest, numCtx); kv > 0 {
+		mem += kv
+		slog.Debug("mlx kv cache estimate", "model", modelName, "num_ctx", numCtx, "kv_bytes", kv)
+	}
+	c.memory.Store(mem)
 
 	return c, nil
+}
+
+// estimateKVCacheBytes returns a best-effort estimate of the KV cache
+// footprint at the configured context length. It returns 0 when config.json
+// is missing or lacks the required fields, so the fit check degrades to
+// the weights-only estimate. Assumes fp16/bf16 (2 bytes/element) which is
+// the dtype used by every model the runner currently supports.
+func estimateKVCacheBytes(m *manifest.ModelManifest, numCtx int) uint64 {
+	data, err := m.ReadConfig("config.json")
+	if err != nil {
+		return 0
+	}
+
+	// Common HuggingFace shape; multimodal models nest the same fields
+	// under "text_config".
+	var raw struct {
+		NumHiddenLayers       int `json:"num_hidden_layers"`
+		NumAttentionHeads     int `json:"num_attention_heads"`
+		NumKeyValueHeads      int `json:"num_key_value_heads"`
+		HeadDim               int `json:"head_dim"`
+		HiddenSize            int `json:"hidden_size"`
+		MaxPositionEmbeddings int `json:"max_position_embeddings"`
+		TextConfig            *struct {
+			NumHiddenLayers       int `json:"num_hidden_layers"`
+			NumAttentionHeads     int `json:"num_attention_heads"`
+			NumKeyValueHeads      int `json:"num_key_value_heads"`
+			HeadDim               int `json:"head_dim"`
+			HiddenSize            int `json:"hidden_size"`
+			MaxPositionEmbeddings int `json:"max_position_embeddings"`
+		} `json:"text_config"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return 0
+	}
+
+	layers, kvHeads, headDim, maxPos := raw.NumHiddenLayers, raw.NumKeyValueHeads, raw.HeadDim, raw.MaxPositionEmbeddings
+	if layers == 0 && raw.TextConfig != nil {
+		layers = raw.TextConfig.NumHiddenLayers
+		kvHeads = raw.TextConfig.NumKeyValueHeads
+		headDim = raw.TextConfig.HeadDim
+		maxPos = raw.TextConfig.MaxPositionEmbeddings
+		if kvHeads == 0 {
+			kvHeads = raw.TextConfig.NumAttentionHeads
+		}
+		if headDim == 0 && raw.TextConfig.NumAttentionHeads > 0 {
+			headDim = raw.TextConfig.HiddenSize / raw.TextConfig.NumAttentionHeads
+		}
+	} else {
+		if kvHeads == 0 {
+			kvHeads = raw.NumAttentionHeads
+		}
+		if headDim == 0 && raw.NumAttentionHeads > 0 {
+			headDim = raw.HiddenSize / raw.NumAttentionHeads
+		}
+	}
+
+	if layers == 0 || kvHeads == 0 || headDim == 0 {
+		return 0
+	}
+
+	ctx := numCtx
+	if ctx <= 0 || (maxPos > 0 && ctx > maxPos) {
+		ctx = maxPos
+	}
+	if ctx <= 0 {
+		return 0
+	}
+
+	const dtypeBytes = 2 // fp16/bf16
+	const kAndV = 2
+	return uint64(kAndV) * uint64(layers) * uint64(kvHeads) * uint64(headDim) * uint64(ctx) * uint64(dtypeBytes)
 }
 
 // WaitUntilRunning waits for the subprocess to be ready.
