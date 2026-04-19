@@ -134,14 +134,20 @@ func NewClient(modelName string, numCtx int) (*Client, error) {
 // estimateKVCacheBytes returns a best-effort estimate of the KV cache
 // footprint at the configured context length. It returns 0 when config.json
 // is missing or lacks the required fields, so the fit check degrades to
-// the weights-only estimate. Assumes fp16/bf16 (2 bytes/element) which is
-// the dtype used by every model the runner currently supports.
+// the weights-only estimate.
 func estimateKVCacheBytes(m *manifest.ModelManifest, numCtx int) uint64 {
 	data, err := m.ReadConfig("config.json")
 	if err != nil {
 		return 0
 	}
+	return estimateKVCacheBytesFromConfig(data, numCtx)
+}
 
+// estimateKVCacheBytesFromConfig parses a HuggingFace-style config.json
+// blob and returns the KV cache footprint at numCtx. Assumes fp16/bf16
+// (2 bytes/element) which is the dtype used by every model the runner
+// currently supports.
+func estimateKVCacheBytesFromConfig(data []byte, numCtx int) uint64 {
 	// Common HuggingFace shape; multimodal models nest the same fields
 	// under "text_config".
 	var raw struct {
