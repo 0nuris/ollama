@@ -73,7 +73,7 @@ func (r *Runner) TextGenerationPipeline(request Request) error {
 
 	request.Sampler.ResetHistory(inputs)
 
-	session := r.cache.begin(r.Model, inputs)
+	session := r.cache.begin(r.Model, inputs, effectiveCtx)
 	defer session.close()
 
 	caches := session.caches

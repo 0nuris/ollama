@@ -1129,6 +1129,12 @@ func (m *Model) Tokenizer() *tokenizer.Tokenizer {
 
 // NewCaches creates cache objects for layers that own KV state.
 func (m *Model) NewCaches() []cache.Cache {
+	return m.NewCachesWithCtx(0)
+}
+
+// NewCachesWithCtx creates cache objects for layers that own KV state,
+// clamping the sliding-window cache size by maxCtx when maxCtx > 0.
+func (m *Model) NewCachesWithCtx(maxCtx int) []cache.Cache {
 	cacheLayers := len(m.Layers)
 	for i, layer := range m.Layers {
 		if layer.KVShareDonor >= 0 {
@@ -1137,10 +1143,15 @@ func (m *Model) NewCaches() []cache.Cache {
 		}
 	}
 
+	sw := int(m.SlidingWindow)
+	if maxCtx > 0 && maxCtx < sw {
+		sw = maxCtx
+	}
+
 	caches := make([]cache.Cache, cacheLayers)
 	for i, layer := range m.Layers[:cacheLayers] {
-		if m.SlidingWindow > 0 && layer.IsSliding {
-			caches[i] = cache.NewRotatingKVCache(int(m.SlidingWindow))
+		if sw > 0 && layer.IsSliding {
+			caches[i] = cache.NewRotatingKVCache(sw)
 		} else {
 			caches[i] = cache.NewKVCache()
 		}

@@ -386,7 +386,7 @@ type requestResult struct {
 func simulateRequest(t *testing.T, kvc *kvCache, inputs, generated []int32, userSnapshotAt ...int) requestResult {
 	t.Helper()
 
-	session := kvc.begin(nil, inputs)
+	session := kvc.begin(nil, inputs, 0)
 	for _, at := range userSnapshotAt {
 		if at > 0 {
 			session.requestSnapshot(at)

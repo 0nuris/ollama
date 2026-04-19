@@ -61,9 +61,17 @@ type cacheSession struct {
 	pendingSnapshots []pendingSnapshot
 }
 
-func (c *kvCache) ensureCaches(m base.Model) {
+func (c *kvCache) ensureCaches(m base.Model, maxCtx int) {
 	if len(c.caches) != 0 {
 		return
+	}
+	if maxCtx > 0 {
+		if cf, ok := m.(interface {
+			NewCachesWithCtx(int) []cache.Cache
+		}); ok {
+			c.caches = cf.NewCachesWithCtx(maxCtx)
+			return
+		}
 	}
 	if cacheFactory, ok := m.(interface{ NewCaches() []cache.Cache }); ok {
 		c.caches = cacheFactory.NewCaches()
@@ -85,9 +93,11 @@ func (c *kvCache) ensureRoot() {
 }
 
 // begin prepares caches for a new request. It finds the nearest
-// matching cache or creates new caches if none match.
-func (c *kvCache) begin(m base.Model, inputs []int32) *cacheSession {
-	c.ensureCaches(m)
+// matching cache or creates new caches if none match. maxCtx, when > 0,
+// is forwarded to model-side cache factories so sliding-window caches
+// can be sized to min(window, maxCtx) instead of the model default.
+func (c *kvCache) begin(m base.Model, inputs []int32, maxCtx int) *cacheSession {
+	c.ensureCaches(m, maxCtx)
 	c.ensureRoot()
 
 	matchPath, matched := findBestMatch(c.root, inputs)

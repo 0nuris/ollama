@@ -438,10 +438,20 @@ func (m *Model) Tokenizer() *tokenizer.Tokenizer {
 
 // NewCaches creates cache objects for all layers.
 func (m *Model) NewCaches() []cache.Cache {
+	return m.NewCachesWithCtx(0)
+}
+
+// NewCachesWithCtx creates cache objects for all layers, clamping the
+// sliding-window cache size by maxCtx when maxCtx > 0.
+func (m *Model) NewCachesWithCtx(maxCtx int) []cache.Cache {
+	sw := int(m.SlidingWindow)
+	if maxCtx > 0 && maxCtx < sw {
+		sw = maxCtx
+	}
 	caches := make([]cache.Cache, len(m.Layers))
 	for i, layer := range m.Layers {
-		if m.SlidingWindow > 0 && layer.IsSliding {
-			caches[i] = cache.NewRotatingKVCache(int(m.SlidingWindow))
+		if sw > 0 && layer.IsSliding {
+			caches[i] = cache.NewRotatingKVCache(sw)
 		} else {
 			caches[i] = cache.NewKVCache()
 		}
